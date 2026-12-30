@@ -1,0 +1,14 @@
+name: PS4 pkg
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker run --rm -u root -e DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 -v "$PWD":/w -w /w openorbisofficial/toolchain:latest make -f ps4/Makefile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clockwise-ps4
+          path: "*.pkg"
+          if-no-files-found: error
