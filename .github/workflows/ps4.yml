@@ -5,8 +5,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Get the latest OpenOrbis toolchain and its samples
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p oo/sdk
+          gh release download -R OpenOrbis/OpenOrbis-PS4-Toolchain -p '*.tar.gz' -D oo/dl
+          for f in oo/dl/*.tar.gz; do tar -xzf "$f" -C oo/sdk; done
+          git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain oo/repo
+          link=$(find oo/sdk -name link.x | head -1)
+          test -n "$link" || { ls -R oo/dl oo/sdk | head -50; exit 1; }
+          chmod -R +x "$(dirname "$link")/bin"
+          echo "TC=$(dirname "$link")" >> "$GITHUB_ENV"
       - name: Build
-        run: docker run --rm -u root -e DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 -v "$PWD":/w -w /w openorbisofficial/toolchain:latest make -f ps4/Makefile
+        run: docker run --rm -u root -e DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 -e OO_PS4_TOOLCHAIN="/w/$TC" -v "$PWD":/w -w /w openorbisofficial/toolchain:latest make -f ps4/Makefile
       - uses: actions/upload-artifact@v4
         with:
           name: clockwise-ps4
