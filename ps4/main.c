@@ -1,6 +1,7 @@
 /* Clockwise for PS4: front end for src/core.h. Stick = cursor, X = grab/throw, Square = add a friend. */
 typedef unsigned long Window;
 #include "core.h"
+#include <pthread.h>
 #include <orbis/libkernel.h>
 #include <orbis/VideoOut.h>
 #include <orbis/Pad.h>
@@ -30,7 +31,8 @@ static int mouse_buttons(void) { return g_held; }
 static void plat_present(Pet *p, const uint32_t *bits, int W, int H, int x, int y, int alpha)
 {
     Shot *s = img_of(p->who);
-    s->buf = (uint32_t *)realloc(s->buf, (size_t)W * H * 4); memcpy(s->buf, bits, (size_t)W * H * 4);
+    uint32_t *nb = (uint32_t *)realloc(s->buf, (size_t)W * H * 4); if (!nb) return;
+    s->buf = nb; memcpy(s->buf, bits, (size_t)W * H * 4);
     s->w = W; s->h = H; s->x = x; s->y = y; s->alpha = alpha;
 }
 static void plat_move(Pet *p, int x, int y) { Shot *s = img_of(p->who); s->x = x; s->y = y; s->alpha = p->alpha; }
@@ -92,8 +94,9 @@ static void compose(void)
     fill(g_cx - 8, g_cy - 1, g_cx + 9, g_cy + 2, 0xffffff40); fill(g_cx - 1, g_cy - 8, g_cx + 2, g_cy + 9, 0xffffff40);
 }
 
-int main(void)
+static void *run(void *arg)
 {
+    (void)arg;
     int video = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, 0);
     size_t one = 0x400000, total = one * 2; off_t phys = 0; void *mem = NULL;
     sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), total, 0x200000, 3, &phys);
@@ -156,4 +159,14 @@ int main(void)
         OrbisKernelEvent ev; int n = 0; sceKernelWaitEqueue(q, &ev, 1, &n, 0);
         back ^= 1;
     }
+}
+
+/* The physics uses very large stack frames, so run it on a thread with a desktop-sized stack. */
+int main(void)
+{
+    pthread_attr_t a; pthread_t t;
+    pthread_attr_init(&a); pthread_attr_setstacksize(&a, 8 * 1024 * 1024);
+    if (pthread_create(&t, &a, run, NULL) == 0) pthread_join(t, NULL);
+    else run(NULL);
+    return 0;
 }
