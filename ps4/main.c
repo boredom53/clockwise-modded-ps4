@@ -8,6 +8,45 @@ typedef unsigned long Window;
 #include <orbis/UserService.h>
 #include <orbis/SystemService.h>
 #include "font.h"
+#include <orbis/AudioOut.h>
+/* libc uses 2-byte wchar_t; literals and headers must agree (see -fshort-wchar in the Makefile) */
+_Static_assert(sizeof(wchar_t) == sizeof(L"a"[0]), "wchar_t size mismatch");
+
+/* sound: one voice at a time, mixed on its own thread at 48 kHz stereo */
+static const uint8_t *volatile snd_data;
+static volatile uint32_t snd_frames, snd_rate, snd_ch, snd_bits, snd_serial;
+static int16_t bang[9600];
+static uint32_t le(const uint8_t *p, int n) { uint32_t v = 0; while (n--) v = v << 8 | p[n]; return v; }
+static void play_pcm(const void *d, uint32_t frames, int rate, int ch, int bits)
+{
+    snd_frames = 0; snd_data = d; snd_rate = rate; snd_ch = ch; snd_bits = bits; snd_serial++; snd_frames = frames;
+}
+static void play_wav(const uint8_t *w)
+{
+    if (!w || memcmp(w, "RIFF", 4)) return;
+    const uint8_t *c = w + 12, *end = w + 8 + le(w + 4, 4); int ch = 1, rate = 22050, bits = 16;
+    for (; c + 8 <= end; c += 8 + ((le(c + 4, 4) + 1) & ~1u)) {
+        if (!memcmp(c, "fmt ", 4)) { ch = le(c + 10, 2); rate = le(c + 12, 4); bits = le(c + 22, 2); }
+        if (!memcmp(c, "data", 4) && ch && bits >= 8) { play_pcm(c + 8, le(c + 4, 4) / (ch * bits / 8), rate, ch, bits); return; }
+    }
+}
+static void *audio(void *arg)
+{
+    (void)arg; static int16_t out[512];
+    sceAudioOutInit();
+    int h = sceAudioOutOpen(0xFF, 0, 0, 256, 48000, 1);
+    if (h < 0) return NULL;
+    uint32_t serial = 0; uint64_t pos = 0;
+    for (;;) {
+        if (serial != snd_serial) { serial = snd_serial; pos = 0; }
+        for (int i = 0; i < 256; i++, pos++) {
+            uint64_t f = pos * snd_rate / 48000; int v = 0;
+            if (f < snd_frames) v = snd_bits == 16 ? (int16_t)le(snd_data + f * snd_ch * 2, 2) : (snd_data[f * snd_ch] - 128) * 256;
+            out[i * 2] = out[i * 2 + 1] = (int16_t)v;
+        }
+        sceAudioOutOutput(h, out);
+    }
+}
 
 /* The toolchain's realloc crashes when it shrinks a large block: the PS4 has no mremap, and its
    fallback copies the OLD size into the new, smaller block. Linked over it with --wrap=realloc. */
@@ -74,7 +113,8 @@ static void plat_pet_monitor(Pet *p)
 static Blood *plat_blood(Pet *p, float *ox, float *oy) { (void)p; *ox = 0; *oy = 0; return &g_blood; }
 static void plat_blood_release(Pet *p) { bl_release(&g_blood, p); }
 static void plat_blood_clear(void) { bl_clear(&g_blood); }
-static void plat_shot_sound(int w) { (void)w; }
+static int g_snd_on = 1, ps_gun, g_act, g_asel;
+static void plat_shot_sound(int w) { (void)w; if (g_snd_on) play_pcm(bang, 9600, 48000, 1, 16); }
 static uint32_t *plat_load_image(const wchar_t *path, int *w, int *h) { (void)path; (void)w; (void)h; return NULL; }
 static int ini_get(const wchar_t *s, const wchar_t *k, int def) { (void)s; (void)k; return def; }
 static void ini_put(const wchar_t *s, const wchar_t *k, int v) { (void)s; (void)k; (void)v; }
@@ -82,7 +122,7 @@ static void ini_gets(const wchar_t *s, const wchar_t *k, wchar_t *out, int cap) 
 static void ini_puts(const wchar_t *s, const wchar_t *k, const wchar_t *v) { (void)s; (void)k; (void)v; }
 static int plat_custom_file(int slot, char *path, int cap) { (void)slot; (void)path; (void)cap; return 0; }
 static void plat_win_nudge(Window w, int dx, int dy, int dw, int dh) { (void)w; (void)dx; (void)dy; (void)dw; (void)dh; }
-static void plat_evil_sound(int which) { (void)which; }
+static void plat_evil_sound(int which) { if (g_snd_on) play_wav(EVIL_WAV(which)); }
 static void plat_quit(void) { }
 static void refresh_plats(void)
 {
@@ -107,8 +147,8 @@ static void fill(int x0, int y0, int x1, int y1, uint32_t c)
 static void text(int x, int y, const wchar_t *t, int max, uint32_t c)
 {
     for (int n = 0; t[n] && n < max; n++, x += 12) {
-        int ch = t[n] >= 'a' && t[n] <= 'z' ? t[n] - 32 : t[n] == 0x2019 ? '\'' : t[n];
-        if (ch < 32 || ch > 90) ch = '?';
+        int ch = t[n] == 0x2019 ? '\'' : t[n];
+        if (ch < 32 || ch > 126) ch = '?';
         for (int i = 0; i < 5; i++) for (int j = 0; j < 7; j++)
             if (FONT[ch - 32][i] >> j & 1) fill(x + i * 2, y + j * 2, x + i * 2 + 2, y + j * 2 + 2, c);
     }
@@ -145,6 +185,50 @@ static void paint_scene(void)
     for (int i = 0; i < 2; i++) fill(shelf[i][0], shelf[i][1], shelf[i][2], shelf[i][3], shelf_c);
     fb = old;
 }
+#define SAVE "/data/clockwise.sav"
+static int g_saved_ok = 1;
+static void save(void)
+{
+    FILE *f = fopen(SAVE, "w"); g_saved_ok = f != NULL; if (!f) return;
+    fprintf(f, "%d %d %d", g_scene, g_size < 0.9 ? 0 : g_size > 1.2 ? 2 : 1, g_snd_on);
+    for (int i = 0; i < WHO_COUNT; i++) if (g_pets[i].alive && g_pets[i].st != ST_BYE) fprintf(f, " %d", i);
+    fclose(f);
+}
+static void load(void)
+{
+    FILE *f = fopen(SAVE, "r"); int scene, size, who, n = 0;
+    if (f && fscanf(f, "%d %d %d", &scene, &size, &g_snd_on) == 3) {
+        g_scene = (unsigned)scene % 3;
+        g_size = size == 0 ? SIZE_TINY : size == 2 ? SIZE_BIG : SIZE_MEDIUM;
+        while (fscanf(f, "%d", &who) == 1) if (who_exists(who)) { spawn(who, NULL); n++; }
+    }
+    if (f) fclose(f);
+    if (!n) spawn(WHO_CLOCKWISE, NULL);
+}
+static Pet *under(int cx, int cy)
+{
+    for (int i = WHO_COUNT - 1; i >= 0; i--) {
+        Shot *s = &g_img[i]; int x = cx - s->x, y = cy - s->y;
+        if (g_pets[i].alive && s->buf && x >= 0 && y >= 0 && x < s->w && y < s->h && (s->buf[y * s->w + x] >> 24)) return &g_pets[i];
+    }
+    return NULL;
+}
+static const struct { const wchar_t *name; int cmd; } ACT[] = {
+    { L"Wave", IDM_WAVE }, { L"Sit down", IDM_SIT }, { L"Jump onto a ledge", IDM_JUMP }, { L"Hang from a ledge", IDM_HANG },
+    { L"Follow my cursor", IDM_FOLLOW }, { L"Say something", IDM_SAY }, { L"Go on a rampage", IDM_CHEESE },
+    { L"Zap somebody", IDM_ZAP }, { L"Kill somebody", IDM_KILL }, { L"Revive everyone", IDM_REVIVE_ALL },
+    { L"Clean up the blood", IDM_CLEAN }, { L"Size: tiny", IDM_TINY }, { L"Size: medium", IDM_MEDIUM }, { L"Size: big", IDM_BIG },
+    { L"Gun mode on/off", -1 }, { L"Sound on/off", -2 }, { L"Bring all friends", -3 }, { L"Bye everyone", IDM_BYE_ALL } };
+#define ACTS ((int)(sizeof ACT / sizeof ACT[0]))
+static Pet *g_target;
+static void act(int cmd)
+{
+    if (cmd == -1) ps_gun = !ps_gun;
+    else if (cmd == -2) g_snd_on = !g_snd_on;
+    else if (cmd == -3) { for (int k = 0; k < g_n; k++) if (!g_pets[g_list[k]].alive) spawn(g_list[k], NULL); }
+    else handle_cmd(g_target && g_target->alive ? g_target : NULL, cmd);
+}
+
 static void compose(void)
 {
     memcpy(fb, g_bg, sizeof g_bg);
@@ -158,7 +242,14 @@ static void compose(void)
         box(x, y, w, h, 0xff101014); box(x + 2, y + 2, w - 4, h - 4, 0xffffffff);
         for (int r = 0; r < rows; r++) text(x + 8, y + 8 + r * 20, g_say[i] + r * 28, 28, 0xff101014);
     }
-    if (g_menu) {
+    if (g_act) {
+        box(440, 60, 400, ACTS * 30 + 70, 0xf0101828);
+        text(464, 76, g_target ? CHARS[g_target->who].name : L"Actions", 30, 0xffffd36b);
+        for (int k = 0; k < ACTS; k++) {
+            if (k == g_asel) box(456, 106 + k * 30, 368, 26, 0xff3b5c90);
+            text(468, 112 + k * 30, ACT[k].name, 28, 0xffffffff);
+        }
+    } else if (g_menu) {
         box(20, 20, SW - 40, SH - 40, 0xf0101828);
         text(44, 40, L"CHARACTERS   X: ADD / REMOVE   CIRCLE: CLOSE   * = ON SCREEN", 90, 0xffffd36b);
         int first = g_sel / 80 * 80;
@@ -169,7 +260,7 @@ static void compose(void)
             text(x + 18, y, CHARS[who].name, 22, 0xffffffff);
         }
     } else {
-        text(16, 700, L"X GRAB   TRIANGLE CHARACTERS   SQUARE ADD ONE   R1 SCENE", 80, 0xffffffff);
+        text(16, 700, ps_gun ? L"GUN MODE: X shoots   OPTIONS actions" : !g_saved_ok ? L"Could not save settings" : L"X grab   Triangle characters   Options actions   Square add   R1 scene", 80, 0xffffffff);
         fill(g_cx - 8, g_cy - 1, g_cx + 9, g_cy + 2, 0xffffff40); fill(g_cx - 1, g_cy - 8, g_cx + 2, g_cy + 9, 0xffffff40);
     }
 }
@@ -196,7 +287,9 @@ static void *run(void *arg)
     g_size = SIZE_MEDIUM;
     bl_init(&g_blood, SW, FLOOR, 1.0f);
     refresh_plats();
-    spawn(WHO_CLOCKWISE, NULL);
+    for (int i = 0; i < 9600; i++) bang[i] = (int16_t)((rand() % 20000 - 10000) * (9600 - i) / 9600);
+    load();
+    pthread_t at; pthread_create(&at, NULL, audio, NULL);
     for (int i = 0; i < WHO_COUNT; i++) if (who_exists(i)) g_list[g_n++] = i;
     paint_scene();
     sceSystemServiceHideSplashScreen();
@@ -207,16 +300,33 @@ static void *run(void *arg)
         OrbisPadData d; memset(&d, 0, sizeof d);
         if (scePadReadState(pad, &d) == 0 && d.connected) {
             int lx = d.leftStick.x - 128, ly = d.leftStick.y - 128;
-            if (!g_menu && abs(lx) > 20) g_cx += lx / 9;
-            if (!g_menu && abs(ly) > 20) g_cy += ly / 9;
+            if (!g_menu && !g_act && abs(lx) > 20) g_cx += lx / 9;
+            if (!g_menu && !g_act && abs(ly) > 20) g_cy += ly / 9;
             g_cx = g_cx < 0 ? 0 : g_cx >= SW ? SW - 1 : g_cx;
             g_cy = g_cy < 0 ? 0 : g_cy >= SH ? SH - 1 : g_cy;
         } else d.buttons = 0;
         uint32_t hit = d.buttons & ~prev; prev = d.buttons;
-        if (hit & ORBIS_PAD_BUTTON_R1) { g_scene = (g_scene + 1) % 3; paint_scene(); }
+        if (hit & ORBIS_PAD_BUTTON_R1) { g_scene = (g_scene + 1) % 3; paint_scene(); save(); }
         if (hit & ORBIS_PAD_BUTTON_TRIANGLE) {
-            g_menu = !g_menu;
+            g_menu = !g_menu; g_act = 0;
+            if (!g_menu) save();
             if (grab) { if (grab->dragging) end_drag(grab); grab->pressed = 0; grab = NULL; }
+        }
+        if ((hit & ORBIS_PAD_BUTTON_OPTIONS) && !g_menu) {
+            g_act = !g_act; g_target = under(g_cx, g_cy);
+            for (int i = 0; !g_target && i < WHO_COUNT; i++) if (g_pets[i].alive) g_target = &g_pets[i];
+            if (grab) { if (grab->dragging) end_drag(grab); grab->pressed = 0; grab = NULL; }
+        }
+        if (g_act) {
+            if (hit & ORBIS_PAD_BUTTON_DOWN) g_asel = (g_asel + 1) % ACTS;
+            if (hit & ORBIS_PAD_BUTTON_UP) g_asel = (g_asel + ACTS - 1) % ACTS;
+            if (hit & ORBIS_PAD_BUTTON_CROSS) { g_act = 0; act(ACT[g_asel].cmd); save(); }
+            if (hit & ORBIS_PAD_BUTTON_CIRCLE) g_act = 0;
+            hit = 0; d.buttons = 0; g_held = 0;
+        } else if (ps_gun && !g_menu && (hit & ORBIS_PAD_BUTTON_CROSS)) {
+            Pet *p = under(g_cx, g_cy);
+            plat_shot_sound(0); if (p) shoot_pet(p, g_cx, g_cy);
+            hit &= ~ORBIS_PAD_BUTTON_CROSS; d.buttons &= ~ORBIS_PAD_BUTTON_CROSS;
         }
         if (g_menu) {
             int step = (hit & ORBIS_PAD_BUTTON_RIGHT) ? 1 : (hit & ORBIS_PAD_BUTTON_LEFT) ? -1
@@ -226,7 +336,7 @@ static void *run(void *arg)
                 Pet *p = &g_pets[g_list[g_sel]];
                 if (!p->alive) spawn(g_list[g_sel], NULL); else despawn(p);
             }
-            if (hit & ORBIS_PAD_BUTTON_CIRCLE) g_menu = 0;
+            if (hit & ORBIS_PAD_BUTTON_CIRCLE) { g_menu = 0; save(); }
             /* pause the pets while choosing */
             last = sceKernelGetProcessTime(); acc = 0;
             hit = 0; d.buttons = 0;
