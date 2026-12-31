@@ -8,6 +8,19 @@ typedef unsigned long Window;
 #include <orbis/UserService.h>
 #include <orbis/SystemService.h>
 
+/* The toolchain's realloc crashes when it shrinks a large block: the PS4 has no mremap, and its
+   fallback copies the OLD size into the new, smaller block. Linked over it with --wrap=realloc. */
+void *__wrap_realloc(void *p, size_t n)
+{
+    if (!p) return malloc(n);
+    size_t old = (((size_t *)p)[-1] & ~(size_t)1) - 2 * sizeof(size_t);   /* usable size (musl chunk header) */
+    void *q = malloc(n);
+    if (!q) return NULL;
+    memcpy(q, p, n < old ? n : old);
+    free(p);
+    return q;
+}
+
 #define SW 1280
 #define SH 720
 #define FLOOR 690
