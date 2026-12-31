@@ -22,5 +22,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: clockwise-ps4
-          path: "*.pkg"
+          path: |
+            *.pkg
+            build/app.elf
           if-no-files-found: error
