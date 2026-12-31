@@ -136,9 +136,12 @@ static void *run(void *arg)
             for (int i = 0; i < WHO_COUNT && !grab; i++) {
                 Shot *s = &g_img[i]; int x = g_cx - s->x, y = g_cy - s->y;
                 if (g_pets[i].alive && s->buf && x >= 0 && y >= 0 && x < s->w && y < s->h && (s->buf[y * s->w + x] >> 24)) {
-                    grab = &g_pets[i]; grab->pressed = 1; grab->down_x = g_cx; grab->down_y = g_cy; begin_drag(grab);
+                    grab = &g_pets[i]; grab->pressed = 1; grab->down_x = g_cx; grab->down_y = g_cy;
+                    /* like the desktop builds: a plain click does not drag, except to catch him mid-air */
+                    if (grab->rb_on && (grab->st == ST_FALL || grab->st == ST_RAGDOLL || grab->st == ST_WHANG || grab->st == ST_EDGE)) begin_drag(grab);
                 }
             }
+        if (grab && g_held && !grab->dragging && abs(g_cx - grab->down_x) + abs(g_cy - grab->down_y) > 6) begin_drag(grab);
         if (!g_held && grab) { if (grab->dragging) end_drag(grab); grab->pressed = 0; grab = NULL; }
         if (hit & ORBIS_PAD_BUTTON_SQUARE)
             for (int n = 0; n < WHO_COUNT; n++) { next = (next + 1) % WHO_COUNT; if (!g_pets[next].alive) { spawn(next, NULL); break; } }
