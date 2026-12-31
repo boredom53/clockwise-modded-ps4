@@ -83,5 +83,7 @@ Accessories, custom images, rope and physics toys, "hang out with", other gun ty
 ## Notes for gigachadtrey (ignore this if you're not gigachadtrey)
 I allow you to implement this into your main Clockwise Modded repository (gigachadtrey/clockwise-modded/) and modify it and update it as long as you credit me as @mcfurrying on Discord.
 If you need to test an in-dev Clockwise PS4 build, message me in Discord DMs or ping me in the websim bot home server.
+### ALSO VERY IMPORTANT
+Add a note on your report for PS4 users to NOT click the "Bring all friends" button. It INSTANTLY crashes your game.
 
 Alright, that's it. Hope you have fun with this build LOL
